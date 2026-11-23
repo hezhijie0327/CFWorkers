@@ -1,4 +1,4 @@
-// v1.0.0 - Bump compatibility_date in every workers/*/wrangler.jsonc to the
+// Bump compatibility_date in every workers/*/wrangler.jsonc to the
 // release date of the latest wrangler version published on npm.
 //
 // Why the latest wrangler release date is the safe maximum: a compatibility
@@ -61,6 +61,6 @@ function main() {
 try {
     main();
 } catch (error) {
-    console.error(error.message);
+    console.error(error instanceof Error ? error.message : error);
     process.exitCode = 1;
 }

@@ -131,10 +131,13 @@ pnpm run lint:fix   # apply safe fixes and formatting
 ### Type Check
 
 ```bash
-pnpm run typecheck  # tsc --noEmit over workers/ (same gate as CI)
+pnpm run typecheck  # tsc --noEmit over workers/ and scripts/ (same gate as CI)
 ```
 Worker files are plain JavaScript; JSDoc annotations plus `tsconfig.json` (checkJs, strict,
 `@cloudflare/workers-types`) give editors and CI real runtime types without a build step.
+Each worker also carries a `/// <reference types="@cloudflare/workers-types" />` line so
+editors resolve worker globals even outside the tsconfig project. Audit scripts type-check
+under `scripts/tsconfig.json` (`@types/node`, `noImplicitAny: false` for terse audit code).
 
 ### Compatibility Date
 
@@ -211,7 +214,6 @@ Enforced by Biome (see `biome.json`); the config matches these rules:
 - All main handlers are async functions
 - Keep functions focused on a single responsibility
 - Use descriptive function names that explain their purpose
-- Add version comments at the top of each file
 
 ### Error Handling
 
@@ -249,7 +251,8 @@ return new Response(JSON.stringify({ error: error.message }), {
 
 ### Comments and Documentation
 
-- Add version and description comment at the top of each file
+- Keep a concise description comment at the top of each file; no version/changelog
+  comments (git history is the changelog)
 - Keep comments concise and focused on explaining "why" not "what"
 - No inline comments for self-evident code
 
@@ -277,4 +280,3 @@ When making changes:
 1. Follow the existing patterns in each file
 2. Test manually by deploying to a staging environment
 3. Ensure backward compatibility when modifying existing functionality
-4. Update version comments when making significant changes

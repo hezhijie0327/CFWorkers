@@ -1,0 +1,20 @@
+{
+    "$schema": "../node_modules/typescript/schemas/tsconfig.schema.json",
+    "compilerOptions": {
+        "target": "es2022",
+        "module": "nodenext",
+        "moduleResolution": "nodenext",
+        // Node-side audit tooling: node: imports and Node globals. The worker
+        // stubs the unit audit installs (addEventListener/caches/fetch) are
+        // typed locally; worker-runtime types stay in the root tsconfig.
+        "types": ["node"],
+        "allowJs": true,
+        "checkJs": true,
+        "strict": true,
+        // Audit tooling favors terse JS; implicit-any noise is accepted.
+        "noImplicitAny": false,
+        "noEmit": true,
+        "skipLibCheck": true
+    },
+    "include": ["*.mjs", "*.js"]
+}

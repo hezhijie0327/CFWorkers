@@ -1,4 +1,4 @@
-// v1.0.0 - Boot a worker under miniflare with every outbound fetch() routed
+// Boot a worker under miniflare with every outbound fetch() routed
 // through this Node process, so HTTPS_PROXY/NODE_USE_ENV_PROXY applies.
 //
 // Why: workerd ignores proxy environment entirely (no proxy flags in the
