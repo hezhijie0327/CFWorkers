@@ -1,4 +1,4 @@
-// v1.0.0 - Full-chain E2E for workers/container-proxy against REAL Docker Hub,
+// Full-chain E2E for workers/container-proxy against REAL Docker Hub,
 // through scripts/dev-via-proxy.mjs (workerd ignores proxy env, so the audit
 // runner routes outbound fetch() through Node where NODE_USE_ENV_PROXY applies).
 //

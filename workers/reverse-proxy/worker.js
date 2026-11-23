@@ -1,8 +1,5 @@
+/// <reference types="@cloudflare/workers-types" />
 // Description: Using Cloudflare Workers to Reverse Proxy everything.
-// Version: 2.2 - upstream Accept-Encoding no longer forwarded (fixes brotli
-//          corruption), edge caching for static assets, upstream Cache-Control
-//          passthrough, CORS preflight answers, WebSocket error propagation,
-//          wider SPA shim (EventSource/sendBeacon/Worker/form.submit/location).
 //
 // Usage:
 //   https://worker/https://example.com/page
@@ -558,7 +555,7 @@ function rewriteCssText(css, ctx) {
 // Charset handling
 // ---------------------------------------------------------------------------
 
-/** @param {string | null} contentType @param {ArrayBuffer} buf */
+/** @param {string | null} contentType @param {ArrayBuffer | Uint8Array} buf */
 function detectCharset(contentType, buf) {
     const fromHeader = /charset=([\w-]+)/i.exec(contentType || "");
     if (fromHeader) {
@@ -569,7 +566,7 @@ function detectCharset(contentType, buf) {
     return fromMeta ? fromMeta[1] : "utf-8";
 }
 
-/** @param {ArrayBuffer} buf @param {string} charset */
+/** @param {ArrayBuffer | Uint8Array} buf @param {string} charset */
 function decodeBody(buf, charset) {
     try {
         return new TextDecoder(charset).decode(buf);
@@ -691,26 +688,122 @@ class ShimInjector {
     }
 }
 
+// HTML rewrite paths, decided in serveHtml:
+// - utf-8/ascii (header-declared, meta-declared, or undeclared) streams
+//   through HTMLRewriter and is labeled utf-8.
+// - Header-declared legacy single/multi-byte encodings (GBK, Shift_JIS, ...)
+//   stream too, keeping the upstream Content-Type: the rewriter preserves
+//   the source encoding and everything we inject (shim, rewritten URLs) is
+//   ASCII, which is safe in those encodings.
+// - Meta-only legacy declarations and UTF-16/32 must buffer and transcode:
+//   the rewriter would emit the source encoding, and the injected ~8KB shim
+//   pushes a declaring meta past the browser's 1024-byte sniffing window
+//   (UTF-16/32 is not ASCII-compatible at all).
+const STREAM_PEEK_BYTES = 4096;
+const UTF8_CHARSET = /^(?:utf-?8|us-ascii|ascii)$/;
+
+/** @param {Uint8Array[]} chunks */
+function concatUint8(chunks) {
+    const out = new Uint8Array(chunks.reduce((n, c) => n + c.byteLength, 0));
+    let offset = 0;
+    for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.byteLength;
+    }
+    return out;
+}
+
+/** @param {ReadableStreamDefaultReader<Uint8Array> | null} reader @param {Uint8Array[]} prefix */
+function continueStream(reader, prefix) {
+    return new ReadableStream({
+        async start(controller) {
+            for (const chunk of prefix) {
+                controller.enqueue(chunk);
+            }
+            try {
+                while (reader) {
+                    const { done, value } = await reader.read();
+                    if (done) {
+                        break;
+                    }
+                    controller.enqueue(value);
+                }
+                controller.close();
+            } catch (error) {
+                controller.error(error);
+            }
+        },
+    });
+}
+
 /** @param {Response} res @param {string} targetUrl @param {URL} urlObj */
 async function serveHtml(res, targetUrl, urlObj) {
-    const buf = await res.arrayBuffer();
-    const html = decodeBody(buf, detectCharset(res.headers.get("Content-Type"), buf));
+    const contentType = res.headers.get("Content-Type") || "";
+    const declared = (/charset=([\w-]+)/i.exec(contentType)?.[1] || "").toLowerCase();
+
+    // No header charset: peek the head to find a BOM/meta declaration before
+    // committing to a path.
+    const prefix = /** @type {Uint8Array[]} */ ([]);
+    let reader = /** @type {ReadableStreamDefaultReader<Uint8Array> | null} */ (null);
+    let effective = declared;
+    let peeked = false;
+    if (!declared && res.body) {
+        peeked = true;
+        reader = res.body.getReader();
+        let seen = 0;
+        while (seen < STREAM_PEEK_BYTES) {
+            const { done, value } = await reader.read();
+            if (done) {
+                reader = null; // peek drained a short body
+                break;
+            }
+            prefix.push(value);
+            seen += value.byteLength;
+            if (/<\/head[\s>]|<body[\s>]/i.test(new TextDecoder("latin1").decode(value))) {
+                break;
+            }
+        }
+        effective = detectCharset(null, concatUint8(prefix)).toLowerCase();
+    }
+
+    const legacy = effective !== "" && !UTF8_CHARSET.test(effective);
+    const transcode = legacy && (declared === "" || /^utf-?(?:16|32)/.test(effective));
 
     const headers = buildResponseHeaders(res, targetUrl, urlObj, {});
-    headers.set("Content-Type", "text/html; charset=utf-8");
     // Rewritten pages embed the shim and per-worker origins; never cache.
     headers.set("Cache-Control", "no-store");
 
     const ctx = makeCtx(targetUrl, urlObj);
     const shim = clientShim(hostTag(new URL(targetUrl).host));
     const injectorState = { injected: false };
-    return new HTMLRewriter()
+    const rewriter = new HTMLRewriter()
         .on(REWRITE_ELEMENTS, new AttrRewriter(ctx))
         .on("meta", new MetaRefreshRewriter(ctx))
         .on("style", new StyleTextRewriter(ctx))
         .on("head", new ShimInjector(shim, injectorState))
-        .on("body", new ShimInjector(shim, injectorState))
-        .transform(new Response(html, { status: res.status, statusText: res.statusText, headers }));
+        .on("body", new ShimInjector(shim, injectorState));
+
+    if (transcode) {
+        const buf = peeked ? await new Response(continueStream(reader, prefix)).arrayBuffer() : await res.arrayBuffer();
+        const html = decodeBody(buf, effective);
+        headers.set("Content-Type", "text/html; charset=utf-8");
+        return rewriter.transform(new Response(html, { status: res.status, statusText: res.statusText, headers }));
+    }
+
+    // Streaming paths: TTFB tracks the first upstream byte and memory stays
+    // bounded. The transform input keeps the upstream Content-Type so the
+    // rewriter decodes (and re-emits) the source charset.
+    if (UTF8_CHARSET.test(effective)) {
+        headers.set("Content-Type", "text/html; charset=utf-8");
+    } // else: legacy header-declared, keep the upstream charset label as-is
+    const rewritten = rewriter.transform(
+        new Response(peeked ? continueStream(reader, prefix) : res.body, {
+            status: res.status,
+            statusText: res.statusText,
+            headers: new Headers({ "Content-Type": contentType || "text/html" }),
+        }),
+    );
+    return new Response(rewritten.body, { status: res.status, statusText: res.statusText, headers });
 }
 
 /** @param {Response} res @param {string} targetUrl @param {URL} urlObj @param {Request | null} cacheKey */
@@ -767,6 +860,12 @@ async function proxyWebSocket(req, targetUrl) {
     const cookie = translateRequestCookie(req.headers.get("cookie"), hostTag(new URL(targetUrl).host));
     if (cookie) {
         headers.set("Cookie", cookie);
+    }
+    // Browsers cannot set headers on a WebSocket, so this only matters for
+    // non-browser clients (ws, websocat, relays) authenticating via header.
+    const authorization = req.headers.get("authorization");
+    if (authorization) {
+        headers.set("Authorization", authorization);
     }
 
     const res = await fetch(upstreamUrl, { headers });

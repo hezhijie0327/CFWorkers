@@ -64,9 +64,10 @@ Unit level (`audit-container-unit.mjs`, mock upstream covers the blocked Docker 
 | Anonymous token       | `/token?service=…&scope=…` ×2                            | 200; second hits cache (upstream count doesn't rise); with Authorization not cached                                                    |
 | Token TTL             | parse `expires_in`                                       | `max-age=min(expires_in-60, 240)`                                                                                                      |
 | Tag manifest          | `/v2/<repo>/manifests/latest`                            | 200 but no-store (tags mutable, not cached)                                                                                            |
-| Digest manifest       | `…/manifests/sha256:<64hex>` ×2                          | 200 + `public, max-age=604800`; second time upstream count doesn't rise                                                                |
-| Blob 307              | `…/blobs/sha256:…`                                       | Server-side follows CDN; CDN side **no Authorization**, UA preserved; cached by worker URL                                             |
-| HEAD blob             | same as above, HEAD                                      | 307 replay keeps HEAD, response has no body                                                                                            |
+| Digest manifest       | `…/manifests/sha256:<64hex>` ×2                          | 200 + `public, max-age=31536000`; second time upstream count doesn't rise                                                              |
+| Digest HEAD           | digest URL, HEAD                                         | Warm digest answers from the edge cache (no upstream hit, no body); cold digest replays 307 as HEAD, no body                           |
+| Range/conditional     | digest URL + `Range`/`If-None-Match`                     | Bypass the cache entirely (no full-200 answer over a 206/304 request); passthrough no-store / upstream count rises                     |
+| Blob 307              | `…/blobs/sha256:…`                                       | Server-side follows CDN; CDN side **no Authorization**, UA/Accept/Range preserved; cached by worker URL                                |
 | **Push 202**          | `POST /v2/<n>/blobs/uploads/`                            | Must **not** follow 202; Location rewritten back to worker origin for PATCH/PUT continuation (PATCH's 204 Location likewise rewritten) |
 | Header filtering      | what the upstream receives                               | No `cf-*`/host/accept-encoding/hop-by-hop; Authorization/Accept preserved                                                              |
 | Real dance            | quay/ghcr/nvcr/mcr: challenge→token(with scope)→manifest | All 200; mcr has no challenge, direct                                                                                                  |
@@ -96,7 +97,7 @@ E2E: `audit-reverse-e2e.mjs` + browser shim assertion page (harness `/shim-test`
 | Userinfo         | `/http://user:pass@…/auth401`              | URL credentials converted to Basic header, URL sanitized                                                                                                                                                            |
 | Referer fallback | `GET /bytes` + proxied-page Referer        | Resolves to target domain (absolute-path semantics), served through the proxy                                                                                                                                       |
 | Git              | `clone`/`push`/`re-clone`                  | Byte-level passthrough, pushed commits visible in a fresh clone                                                                                                                                                     |
-| WebSocket        | shim page ws echo                          | Send/receive echo + close propagates both ways; subprotocol negotiation echoed (RFC 6455); upgrade carries translated cookies                                                                                       |
+| WebSocket        | shim page ws echo                          | Send/receive echo + close propagates both ways; subprotocol negotiation echoed (RFC 6455); upgrade carries translated cookies + client Authorization (harness `/ws-auth` gates on it)                               |
 | Shim (browser)   | in-page assertions on harness `/shim-test` | fetch(rel/abs/Request), XHR, EventSource, sendBeacon, Worker, pushState/replaceState (including idempotence), cookie read/write, img.src, srcset, insertRule, direct form.submit() call, WS — all through the proxy |
 | Real sites       | example.com, raw.githubusercontent.com     | Pages render correctly (including multilingual charsets), raw fetch 200                                                                                                                                             |
 
@@ -105,7 +106,7 @@ E2E: `audit-reverse-e2e.mjs` + browser shim assertion page (harness `/shim-test`
 ## 6. Protocol-correctness scan checklist (walk every item each round)
 
 1. **Redirect semantics**: only 3xx followed server-side; 2xx `Location` (upload sessions) rewritten back to the proxy.
-2. **Credentials don't cross origins**: server-side follows of cross-origin redirects carry only UA; Authorization never reaches the CDN.
+2. **Credentials don't cross origins**: server-side follows of cross-origin redirects carry UA, Accept and Range (none are credentials); Authorization never reaches the CDN.
 3. **Accept-Encoding**: not passed through (upstream zstd/br compression coming back + us stripping the CE header = garbled; HTML rewriting also needs plaintext); the runtime negotiates gzip itself and transparently decompresses.
 4. **Conditional requests**: If-None-Match/If-Modified-Since passed through, 304 passed through.
 5. **Method preservation**: 307/308/HEAD replays keep the original method; 204/304 have no body; GET/HEAD fetches sent without a body.
@@ -113,14 +114,14 @@ E2E: `audit-reverse-e2e.mjs` + browser shim assertion page (harness `/shim-test`
 7. **Charset**: meta sniff + transcoded output utf-8.
 8. **hop-by-hop / cf-\* / Referrer-Policy**: stripped on the request side; CSP/XFO/COOP/COEP/CORP/RP stripped on the response side.
 9. **CORS**: proxy responses and error JSON carry the `*` trio; OPTIONS preflight answered locally with 204.
-10. **Streaming**: everything streamed except HTML/CSS (must buffer for rewriting) and ≤8MB cache writes.
+10. **Streaming**: HTML streams through HTMLRewriter (TTFB/memory bounded). The rewriter re-emits the source encoding: utf-8 pages are labeled utf-8, header-declared legacy encodings keep the upstream Content-Type (injections are ASCII), and meta-only legacy / UTF-16-32 buffer+transcode to utf-8 (the shim would push a declaring meta past the 1024-byte sniffing window). Everything else streamed except CSS (must buffer for url() rewriting) and ≤8MB cache writes.
 11. **WS**: subprotocol echo, cookie translation, error/close bidirectional propagation, fallback for invalid close codes.
 
 ## 7. Performance audit dimensions
 
 - **Edge cache gating** (consistent across both workers): 200 GET, no Set-Cookie, type/immutability gating (container: digest-addressed blob/manifest + anonymous token; reverse: static-type whitelist + upstream CC explicitly allows), requests with range/conditional/Authorization/cookie always bypass.
 - **Dual-track cache writes**: ≤8MB buffered then **inline await put** (deterministic); larger goes tee-streamed waitUntil (the production-standard path; can't be verified in local dev, see §10). TTFB cost limited to the buffered path.
-- **CC policy**: rewritten HTML / auth / errors → no-store; digest-immutable content → 7 days; everything else passes upstream directives through (browser caching and revalidate semantics preserved).
+- **CC policy**: rewritten HTML / auth / errors → no-store; digest-immutable content → 1 year (content-addressed, never changes); everything else passes upstream directives through (browser caching and revalidate semantics preserved).
 - **No X-Proxy-Cache diagnostic header**: responses with `public, max-age` get replayed as-is by shared cache layers, freezing the diagnostic header into the cache (empirically proven). Cache-hit assertions always use upstream counts.
 - **Subrequest count**: normal path 1 fetch + ≤1 cache lookup; repeated token/manifest/blob pulls absorbed by cache (= the core anti-rate-limit benefit; Docker Hub anonymous 100/hour counted per egress IP).
 
@@ -160,5 +161,5 @@ E2E: `audit-reverse-e2e.mjs` + browser shim assertion page (harness `/shim-test`
 ## 11. Closing loop
 
 1. Fix → `pnpm run ci` → impact-surface matrix (§4/§5 full suite) → full-matrix re-run.
-2. Each round, land new lessons into docs: this file (new matrix rows/new traps), AGENTS.md (convention changes), README (capability table/usage), worker header version comments (bump on significant changes).
+2. Each round, land new lessons into docs: this file (new matrix rows/new traps), AGENTS.md (convention changes), README (capability table/usage).
 3. Commit style: conventional (`fix(proxy): …` / `feat(container): …` / `docs: …`), docs committed separately from code.

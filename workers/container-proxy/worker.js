@@ -1,7 +1,5 @@
+/// <reference types="@cloudflare/workers-types" />
 // Description: Using Cloudflare Workers to speed up container repo visiting.
-// Version: 1.2 - off-host auth realm routing, upload-session Location rewrite,
-//          redirect replay keeps HEAD, edge caching for anonymous tokens and
-//          digest-addressed blobs/manifests, CORS preflight.
 //
 // Usage: docker.<worker-host>/v2/... proxies Docker Hub, ghcr.<worker-host>/...
 // proxies GHCR, etc. Auth challenges are rewritten so `docker login` and pulls
@@ -52,7 +50,7 @@ const CORS_HEADERS = {
 // be shared at the edge across clients (repeat pulls stop hitting upstream
 // rate limits). Tag manifests and authenticated content stay no-store.
 const IMMUTABLE_PATH_PATTERN = /\/v2\/.+\/(blobs|manifests)\/sha256[:-][0-9a-f]{64}$/i;
-const IMMUTABLE_CACHE_CONTROL = "public, max-age=604800";
+const IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000";
 const MAX_CACHEABLE_BYTES = 400 * 1024 * 1024; // Cloudflare edge objects cap at ~512MB
 const MAX_BUFFERED_CACHE_BYTES = 8 * 1024 * 1024; // buffer puts up to this size, stream larger
 
@@ -118,7 +116,7 @@ async function fetchHandler(e) {
         if (immutable) {
             const hit = await caches.default.match(cacheKey(request));
             if (hit) {
-                return cachedResponse(hit);
+                return cachedResponse(hit, request.method === "HEAD");
             }
         }
 
@@ -189,7 +187,7 @@ async function proxyAuthEndpoint(request, url, auth) {
     if (key) {
         const hit = await caches.default.match(key);
         if (hit) {
-            return cachedResponse(hit);
+            return cachedResponse(hit, false);
         }
     }
 
@@ -259,6 +257,15 @@ async function followUpstreamRedirect(response, request, upstreamUrl, immutable,
     if (userAgent) {
         headers.set("User-Agent", userAgent);
     }
+    // Accept and Range are not credentials: carrying them across the redirect
+    // keeps manifest content negotiation and resumable downloads working,
+    // while Authorization still never crosses origins.
+    for (const name of ["accept", "range"]) {
+        const value = request.headers.get(name);
+        if (value) {
+            headers.set(name, value);
+        }
+    }
     const res = await fetch(
         new Request(target, { method: keepMethod ? request.method : "GET", headers, redirect: "follow" }),
     );
@@ -321,13 +328,26 @@ function isImmutableContent(url, request) {
     // 64-hex digest identifies immutable content, private manifests included -
     // so the accepted tradeoff (documented in AUDIT.md) is that anyone holding
     // a private digest could read it from this worker's cache.
-    return request.method === "GET" && IMMUTABLE_PATH_PATTERN.test(url.pathname);
+    if (request.method !== "GET" && request.method !== "HEAD") {
+        return false;
+    }
+    // The cache cannot slice or revalidate, so Range and conditional requests
+    // pass through: a hit would answer a full 200 where the cold path returns
+    // the correct 206/304.
+    if (
+        request.headers.has("range") ||
+        request.headers.has("if-none-match") ||
+        request.headers.has("if-modified-since")
+    ) {
+        return false;
+    }
+    return IMMUTABLE_PATH_PATTERN.test(url.pathname);
 }
 
-/** @param {Response} hit */
-function cachedResponse(hit) {
+/** @param {Response} hit @param {boolean} headOnly */
+function cachedResponse(hit, headOnly) {
     const headers = new Headers(hit.headers);
-    return new Response(hit.body, { status: hit.status, headers });
+    return new Response(headOnly ? null : hit.body, { status: hit.status, headers });
 }
 
 /** @param {Response} response @param {Headers} headers @param {Request} request @param {any} event */

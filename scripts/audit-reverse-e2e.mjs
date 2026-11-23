@@ -1,4 +1,4 @@
-// v1.0.0 - E2E audit for workers/reverse-proxy against the local harness.
+// E2E audit for workers/reverse-proxy against the local harness.
 //
 // Prerequisites (see AUDIT.md §1/§5):
 //   node scripts/audit-upstream.mjs                          (:8901 harness)
@@ -7,12 +7,16 @@
 //
 // Plain Node.js, no dependencies. Exit code 1 on any failure.
 
+import { randomBytes } from "node:crypto";
+import http from "node:http";
+
 const WORKER = "http://127.0.0.1:8788";
 const UPSTREAM = "http://127.0.0.1:8901";
 const PROXIED = (path) => `${WORKER}/${UPSTREAM}${path}`;
 
 let passed = 0;
 let failed = 0;
+/** @param {string} name @param {boolean} condition @param {string | null} [detail] */
 function check(name, condition, detail = "") {
     if (condition) {
         passed += 1;
@@ -313,10 +317,46 @@ console.log("reverse-proxy E2E audit (wrangler dev :8788 vs harness :8901)");
     );
     const sse = await req(PROXIED("/sse"));
     check("sse-ct", (sse.headers.get("content-type") || "").includes("text/event-stream"));
-    const reader = sse.body.getReader();
-    const { value } = await reader.read();
-    await reader.cancel();
+    const reader = sse.body?.getReader();
+    const { value } = (await reader?.read()) ?? {};
+    await reader?.cancel();
     check("sse-first-event", new TextDecoder().decode(value).includes("sse-ok"));
+}
+
+// 15. WebSocket handshake forwards the client Authorization header
+//     (harness /ws-auth answers 101 only for `Bearer audit-secret`)
+{
+    /** @param {string} path @param {Record<string, string>} extra */
+    const wsUpgrade = (path, extra = {}) =>
+        new Promise((resolve, reject) => {
+            const r = http.request({
+                host: "127.0.0.1",
+                port: 8788,
+                path,
+                headers: {
+                    Connection: "Upgrade",
+                    Upgrade: "websocket",
+                    "Sec-WebSocket-Version": "13",
+                    "Sec-WebSocket-Key": randomBytes(16).toString("base64"),
+                    ...extra,
+                },
+            });
+            r.on("upgrade", (res, socket) => {
+                socket.destroy();
+                resolve(res.statusCode);
+            });
+            r.on("response", (res) => {
+                res.resume();
+                resolve(res.statusCode);
+            });
+            r.on("error", reject);
+            setTimeout(() => r.destroy(new Error("upgrade timeout")), 10_000);
+            r.end();
+        });
+    const ok = await wsUpgrade(`/${UPSTREAM}/ws-auth`, { Authorization: "Bearer audit-secret" });
+    check("ws-auth-forwarded-101", ok === 101, `${ok}`);
+    const denied = await wsUpgrade(`/${UPSTREAM}/ws-auth`);
+    check("ws-auth-missing-502", denied === 502, `${denied}`);
 }
 
 console.log(`reverse-proxy E2E audit: ${passed} passed, ${failed} failed`);

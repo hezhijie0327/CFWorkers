@@ -1,4 +1,4 @@
-// v1.0.0 - E2E audit for workers/container-proxy against REAL registries.
+// E2E audit for workers/container-proxy against REAL registries.
 //
 // Prerequisites: wrangler dev on :8787 (see AUDIT.md §1). Subdomain routing
 // is driven via the Host header (node:http allows overriding it, fetch does
@@ -139,21 +139,30 @@ console.log("container-proxy E2E audit (wrangler dev :8787 vs real registries)")
             first.status === 200 &&
                 second.status === 200 &&
                 first.body.equals(second.body) &&
-                first.headers["cache-control"] === "public, max-age=604800" &&
+                first.headers["cache-control"] === "public, max-age=31536000" &&
                 second.headers.age !== undefined,
             `first=${first.status} second=${second.status} cc=${second.headers["cache-control"]} age=${second.headers.age}`,
         );
     }
-    // HEAD blob through redirect keeps HEAD
-    if (manifest) {
+    // HEAD of a warm digest URL answers from the edge cache (no upstream hit)
+    if (manifest && digest) {
         const head = await request("quay", `/v2/prometheus/busybox/manifests/${digest}`, {
             method: "HEAD",
             headers: { Accept: MANIFEST_ACCEPT },
         });
         check(
-            "quay-head-manifest-no-body",
-            head.status === 200 && head.body.length === 0,
-            `${head.status} len=${head.body.length}`,
+            "quay-head-manifest-cached",
+            head.status === 200 && head.body.length === 0 && head.headers.age !== undefined,
+            `${head.status} len=${head.body.length} age=${head.headers.age}`,
+        );
+        // Range requests bypass the cache even when warm (no full-200 answer)
+        const ranged = await request("quay", `/v2/prometheus/busybox/manifests/${digest}`, {
+            headers: { Accept: MANIFEST_ACCEPT, Range: "bytes=0-3" },
+        });
+        check(
+            "quay-range-bypasses-cache",
+            (ranged.status === 206 || ranged.status === 200) && ranged.headers["cache-control"] === "no-store",
+            `${ranged.status} cc=${ranged.headers["cache-control"]}`,
         );
     }
 }

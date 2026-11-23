@@ -1,4 +1,4 @@
-// v1.0.0 - Unit-level audit for workers/container-proxy/worker.js.
+// Unit-level audit for workers/container-proxy/worker.js.
 //
 // Docker Hub and docker.elastic.co are unreachable from some networks (the
 // very reason the worker exists), so their full protocol paths are exercised
@@ -10,22 +10,25 @@
 //
 // Plain Node.js, no dependencies: `node scripts/audit-container-unit.mjs`.
 
-import { pathToFileURL } from "node:url";
-
-const WORKER = new URL("../workers/container-proxy/worker.js", import.meta.url).pathname;
+// File URL kept whole (no .pathname roundtrip): on Windows the pathname
+// gains a leading slash and pathToFileURL would double the drive letter.
+const WORKER = new URL("../workers/container-proxy/worker.js", import.meta.url).href;
 const WORKER_ORIGIN = "https://docker.a.test";
 
 // ---------------------------------------------------------------------------
 // Test doubles: addEventListener capture, memory Cache API, mocked fetch
 // ---------------------------------------------------------------------------
 
+/** @type {{ [type: string]: any }} */
 const handlers = {};
 globalThis.addEventListener = (type, handler) => {
     handlers[type] = handler;
 };
 
 const cacheStore = new Map();
-globalThis.caches = {
+// In-memory stand-in for the workerd Cache API (Node's CacheStorage has no
+// per-namespace `default`).
+/** @type {any} */ (globalThis).caches = {
     default: {
         async match(key) {
             return cacheStore.get(key.url);
@@ -47,6 +50,7 @@ function record(call) {
 
 const DIGEST = `sha256:${"a1".repeat(32)}`;
 const BLOB_DIGEST = `sha256:${"b2".repeat(32)}`;
+const BLOB_DIGEST2 = `sha256:${"c3".repeat(32)}`;
 const CDN_BODY = "BLOB-BYTES-v1";
 
 globalThis.fetch = async (input, init) => {
@@ -85,7 +89,7 @@ globalThis.fetch = async (input, init) => {
                 },
             });
         }
-        if (call.path.startsWith(`/v2/library/alpine/blobs/${BLOB_DIGEST}`)) {
+        if (call.path.startsWith("/v2/library/alpine/blobs/")) {
             return new Response(null, {
                 status: 307,
                 headers: { Location: "https://production.cloudfront.docker.com/registry-v2/blob?sig=1" },
@@ -128,7 +132,7 @@ globalThis.fetch = async (input, init) => {
     return new Response("mock 404", { status: 404 });
 };
 
-await import(pathToFileURL(WORKER).href);
+await import(WORKER);
 
 // ---------------------------------------------------------------------------
 // Driver
@@ -248,7 +252,7 @@ console.log("container-proxy unit audit");
     check("digest-manifest-200", first.status === 200);
     check(
         "digest-manifest-immutable-cc",
-        first.headers.get("cache-control") === "public, max-age=604800",
+        first.headers.get("cache-control") === "public, max-age=31536000",
         first.headers.get("cache-control"),
     );
     check("digest-manifest-served-from-cache", (await second.json()).schemaVersion === 2);
@@ -293,16 +297,29 @@ console.log("container-proxy unit audit");
     check("cdn-keeps-user-agent", cdn.headers["user-agent"] === "docker/27.0 unit");
 }
 
-// 9. HEAD blob: 307 replayed as HEAD, response has no body
+// 9. HEAD blob: warm digest answers from the edge cache; cold digest 307
+//    replays as HEAD with no body
 {
-    const res = await run(
+    const warm = await run(
         new Request(`${WORKER_ORIGIN}/v2/library/alpine/blobs/${BLOB_DIGEST}`, {
             method: "HEAD",
             headers: { "User-Agent": "docker/27.0 unit" },
         }),
     );
-    check("head-blob-no-body", res.status === 200 && res.body === null);
-    check("head-replayed-as-head", count("HEAD production.cloudfront.docker.com/registry-v2/blob?sig=1") >= 1);
+    check("head-warm-cache-hit", warm.status === 200 && warm.body === null, `${warm.status}`);
+    check(
+        "head-warm-no-upstream",
+        count(`GET registry-1.docker.io/v2/library/alpine/blobs/${BLOB_DIGEST}`) === 1 &&
+            count(`HEAD registry-1.docker.io/v2/library/alpine/blobs/${BLOB_DIGEST}`) === 0,
+    );
+    const cold = await run(
+        new Request(`${WORKER_ORIGIN}/v2/library/alpine/blobs/${BLOB_DIGEST2}`, {
+            method: "HEAD",
+            headers: { "User-Agent": "docker/27.0 unit" },
+        }),
+    );
+    check("head-cold-no-body", cold.status === 200 && cold.body === null, `${cold.status}`);
+    check("head-cold-replayed-as-head", count("HEAD production.cloudfront.docker.com/registry-v2/blob?sig=1") >= 1);
 }
 
 // 10. upload session: 202 Location rewritten back to the worker, not followed
@@ -351,6 +368,42 @@ console.log("container-proxy unit audit");
         ) === 1,
     );
     check("elastic-token-200", token.status === 200 && body.token === "elastic-tok");
+}
+
+// 12. Range/conditional requests bypass the digest cache; redirect replay
+//     carries Accept/Range but never Authorization
+{
+    const ranged = await run(
+        get(`/v2/library/alpine/blobs/${BLOB_DIGEST}`, {
+            Range: "bytes=0-3",
+            Accept: "application/octet-stream",
+            Authorization: "Bearer tok-anon",
+        }),
+    );
+    check(
+        "range-bypass-upstream",
+        ranged.status === 200 && count(`GET registry-1.docker.io/v2/library/alpine/blobs/${BLOB_DIGEST}`) === 2,
+        `${ranged.status} count=${count(`GET registry-1.docker.io/v2/library/alpine/blobs/${BLOB_DIGEST}`)}`,
+    );
+    const cdn = upstreamCalls.filter((c) => c.host === "production.cloudfront.docker.com").at(-1);
+    check(
+        "cdn-keeps-accept-range",
+        cdn !== undefined && cdn.headers.range === "bytes=0-3" && cdn.headers.accept === "application/octet-stream",
+        JSON.stringify(cdn?.headers),
+    );
+    check("cdn-still-no-authorization", cdn !== undefined && cdn.headers.authorization === undefined);
+    const conditional = await run(
+        get(`/v2/library/alpine/manifests/${DIGEST}`, {
+            "If-None-Match": '"anything"',
+            Authorization: "Bearer tok-anon",
+        }),
+    );
+    check(
+        "conditional-bypass-upstream",
+        conditional.headers.get("cache-control") === "no-store" &&
+            count(`GET registry-1.docker.io/v2/library/alpine/manifests/${DIGEST}`) === 2,
+        `cc=${conditional.headers.get("cache-control")} count=${count(`GET registry-1.docker.io/v2/library/alpine/manifests/${DIGEST}`)}`,
+    );
 }
 
 console.log(`container-proxy unit audit: ${passed} passed, ${failed} failed`);

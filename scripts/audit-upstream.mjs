@@ -1,4 +1,4 @@
-// v1.0.0 - Deterministic local upstream (:8901) for reverse-proxy audit runs.
+// Deterministic local upstream (:8901) for reverse-proxy audit runs.
 //
 // Serves every protocol edge the reverse proxy must handle: HTML rewriting
 // fixtures, GBK transcoding, gzip/brotli negotiation, redirects (abs+rel,
@@ -493,7 +493,15 @@ const server = http.createServer((req, res) => {
 });
 
 server.on("upgrade", (req, socket) => {
-    recordHit("/ws");
+    const path = new URL(req.url || "/", ORIGIN).pathname;
+    recordHit(path);
+    // Token-gated echo endpoint: proves the proxy forwards client
+    // Authorization on the WebSocket handshake (browsers cannot set it).
+    if (path === "/ws-auth" && req.headers.authorization !== "Bearer audit-secret") {
+        socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+    }
     handleWebSocket(req, socket);
 });
 
