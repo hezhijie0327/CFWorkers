@@ -15,6 +15,7 @@ When a multi-step task is interrupted, write progress to `HANDOVER.md` so the ne
 **Don't assume. Don't hide confusion. Surface tradeoffs.**
 
 Before implementing:
+
 - State your assumptions explicitly. If uncertain, ask.
 - If multiple interpretations exist, present them — don't pick silently.
 - If a simpler approach exists, say so. Push back when warranted.
@@ -37,12 +38,14 @@ Ask yourself: "Would a senior engineer say this is overcomplicated?" If yes, sim
 **Touch only what you must. Clean up only your own mess.**
 
 When editing existing code:
+
 - Don't "improve" adjacent code, comments, or formatting.
 - Don't refactor things that aren't broken.
 - Match existing style, even if you'd do it differently.
 - If you notice unrelated dead code, mention it — don't delete it.
 
 When your changes create orphans:
+
 - Remove imports/variables/functions that YOUR changes made unused.
 - Don't remove pre-existing dead code unless asked.
 
@@ -53,11 +56,13 @@ The test: Every changed line should trace directly to the user's request.
 **Define success criteria. Loop until verified.**
 
 Transform tasks into verifiable goals:
+
 - "Add validation" → "Write tests for invalid inputs, then make them pass"
 - "Fix the bug" → "Write a test that reproduces it, then make it pass"
 - "Refactor X" → "Ensure tests pass before and after"
 
 For multi-step tasks, state a brief plan:
+
 ```
 1. [Step] → verify: [check]
 2. [Step] → verify: [check]
@@ -69,6 +74,7 @@ Strong success criteria let you loop independently. Weak criteria ("make it work
 **These guidelines are working if:** fewer unnecessary changes in diffs, fewer rewrites due to overcomplication, and clarifying questions come before implementation rather than after mistakes.
 
 **Additional rules:**
+
 - Be concise in output but thorough in reasoning.
 - Do not re-read files you have already read.
 - User instructions always override this file.
@@ -111,6 +117,7 @@ Family-wide Markdown rules, shared verbatim across all ZJ projects:
 
 This repository contains Cloudflare Workers scripts for various purposes. Each worker lives in
 its own directory with a `worker.js` and a per-worker `wrangler.jsonc`:
+
 - workers/container-proxy/worker.js: Container registry proxy for Docker, GCR, etc.
 - workers/reverse-proxy/worker.js: General reverse proxy
 
@@ -178,6 +185,7 @@ proxy env entirely. The runner accepts any worker directory argument.
 
 Each worker directory has its own `wrangler.jsonc` (adjust `name` to the worker name on your
 account). Deploy from the repo root or from inside the worker directory:
+
 ```bash
 wrangler deploy --config workers/container-proxy/wrangler.jsonc
 wrangler deploy --config workers/reverse-proxy/wrangler.jsonc
@@ -188,6 +196,7 @@ wrangler deploy --config workers/reverse-proxy/wrangler.jsonc
 ### General Formatting
 
 Enforced by Biome (see `biome.json`); the config matches these rules:
+
 - Use 4 spaces for indentation (not tabs)
 - Keep lines under 120 characters when possible
 - No trailing whitespace
@@ -277,6 +286,7 @@ return new Response(JSON.stringify({ error: error.message }), {
 - Group related functionality together
 
 When making changes:
+
 1. Follow the existing patterns in each file
 2. Test manually by deploying to a staging environment
 3. Ensure backward compatibility when modifying existing functionality

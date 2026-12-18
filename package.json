@@ -11,12 +11,12 @@
         "ci": "pnpm run lint && pnpm run typecheck"
     },
     "devDependencies": {
-        "@biomejs/biome": "2.6.4",
-        "@cloudflare/workers-types": "^5.20261113.1",
-        "@types/node": "^26.6.6",
-        "miniflare": "4.20260730.0",
-        "typescript": "^7.0.2",
-        "wrangler": "^4.162.0"
+        "@biomejs/biome": "2.6.11",
+        "@cloudflare/workers-types": "^5.20261216.1",
+        "@types/node": "^26.6.12",
+        "miniflare": "5.20261216.0",
+        "typescript": "^7.1.2",
+        "wrangler": "^4.176.0"
     },
     "packageManager": "pnpm@12.16.1"
 }

@@ -26,7 +26,7 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { Miniflare } from "miniflare";
+import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 
 const [dir, portArg] = process.argv.slice(2);
 if (!dir) {
@@ -50,21 +50,23 @@ if (process.env.GITHUB_TOKEN) {
 const scriptPath = join(dir, "worker.js");
 const script = readFileSync(scriptPath, "utf8");
 
-const mf = new Miniflare({
-    // Pass the source rather than scriptPath: workerd's sandbox refuses paths
-    // that leave the starting directory (auditing workers from other repos).
-    script,
-    // ES-module workers (export default) vs the deprecated service-worker
-    // format - workerd rejects `export` when booted as a classic script.
-    modules: /export\s+default/.test(script),
-    compatibilityDate: "2026-08-06",
-    cache: true,
-    ...(Object.keys(bindings).length ? { bindings } : {}),
-    outboundService(request) {
-        // Node-context fetch: honors NODE_USE_ENV_PROXY + HTTPS_PROXY.
-        return globalThis.fetch(request.url, request);
-    },
-});
+const mf = new Miniflare(
+    convertV4MiniflareOptions({
+        // Pass the source rather than scriptPath: workerd's sandbox refuses paths
+        // that leave the starting directory (auditing workers from other repos).
+        script,
+        // ES-module workers (export default) vs the deprecated service-worker
+        // format - workerd rejects `export` when booted as a classic script.
+        modules: /export\s+default/.test(script),
+        compatibilityDate: "2026-08-06",
+        cache: true,
+        ...(Object.keys(bindings).length ? { bindings } : {}),
+        outboundService(request) {
+            // Node-context fetch: honors NODE_USE_ENV_PROXY + HTTPS_PROXY.
+            return globalThis.fetch(request.url, /** @type {any} */ (request));
+        },
+    }),
+);
 
 const server = createServer(async (req, res) => {
     // Preserve the caller's Host header in the URL so Host-based subdomain
@@ -79,14 +81,20 @@ const server = createServer(async (req, res) => {
     }
     const hasBody = req.method !== "GET" && req.method !== "HEAD";
     try {
-        const upstream = await mf.dispatchFetch(url, {
-            method: req.method,
-            headers,
-            body: hasBody ? Readable.toWeb(req) : undefined,
-            // redirect: workers handle Location themselves; never auto-follow.
-            redirect: "manual",
-            ...(hasBody ? { duplex: "half" } : {}),
-        });
+        // The init object is the Node fetch shape (node:stream/web body); the
+        // miniflare 5 types pin the workerd RequestInit variant - the runtime
+        // accepts this shape directly.
+        const upstream = await mf.dispatchFetch(
+            url,
+            /** @type {any} */ ({
+                method: req.method,
+                headers,
+                body: hasBody ? Readable.toWeb(req) : undefined,
+                // redirect: workers handle Location themselves; never auto-follow.
+                redirect: "manual",
+                ...(hasBody ? { duplex: "half" } : {}),
+            }),
+        );
         const responseHeaders = {};
         for (const [key, value] of upstream.headers) {
             if (key.toLowerCase() !== "set-cookie") {
